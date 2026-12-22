@@ -292,6 +292,12 @@ impl GpuBindings for Cuda {
         args: &mut [*mut c_void],
         smem: c_uint,
     ) -> CudaResult {
+        // above 48 KiB, dynamic shared memory must be opted into per function
+        if smem > 48 * 1024 {
+            const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+            error::driver(cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as c_int))?;
+        }
+
         error::driver(cuLaunchKernel(
             func,
             gdim.x,
@@ -611,6 +617,7 @@ mod raw {
         pub fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult;
         pub fn cuModuleUnload(hmod: CUmodule) -> CUresult;
         pub fn cuModuleGetFunction(hfunc: *mut CUfunction, hmod: CUmodule, name: *const c_char) -> CUresult;
+        pub fn cuFuncSetAttribute(hfunc: CUfunction, attrib: c_int, value: c_int) -> CUresult;
     }
 
     // cuBLAS

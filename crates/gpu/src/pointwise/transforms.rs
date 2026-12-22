@@ -1,15 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bullet_compiler::{
-    ir::{NodeId, OpId},
+    ir::{NodeId, Op, OpId},
     tensor::{
-        DType, IRTrace, OpType, TType, TensorIR, TensorOp,
+        DType, IRTrace, OpType, TType, Tensor, TensorIR, TensorOp,
         operation::{SubGraph, Unary},
         transform::{IRTransform, inline::InlineSubgraphs, modify::AddOperation},
     },
 };
 
-use crate::{pointwise::FusedPointwise, runtime::DeviceProps};
+use crate::{
+    bucket::{BucketMatmul, BucketMatmulGradW},
+    pointwise::FusedPointwise,
+    runtime::DeviceProps,
+};
 
 /// Lower individual ops to FusedPointwise
 #[derive(Clone, Debug)]
@@ -132,9 +136,9 @@ impl IRTransform for FusePointwise {
 /// (producer, output index, node, consumers)
 type Candidate = (OpId, usize, NodeId, Vec<OpId>);
 
-/// Store large F32 tensors that one fused kernel writes and other fused kernels read (e.g. the
-/// activations a forward kernel saves for the backward) as F16: the writer rounds them, the readers
-/// convert them back, halving the memory traffic for them.
+/// Store large F32 tensors that one fused kernel writes and other fused kernels (or bucket matmuls,
+/// as their input `x`) read (e.g. the activations a forward kernel saves for the backward) as F16:
+/// the writer rounds them, the readers convert them back, halving the memory traffic for them.
 /// On by default, `BULLET_F16_ACTS=0` disables it: values are rounded to 11 significant bits, and
 /// small values (e.g. gradients) can flush to zero.
 #[derive(Clone, Debug)]
@@ -170,13 +174,34 @@ impl HalfIntermediates {
                 }
 
                 let consumers = ops.iter().filter(|c| c.inputs().contains(&node)).collect::<Vec<_>>();
-                if !consumers.is_empty() && consumers.iter().all(|c| c.data().downcast::<FusedPointwise>().is_some()) {
+                if !consumers.is_empty() && consumers.iter().all(|c| Self::reads_half(c, node)) {
                     return Ok(Some((op.id(), o, node, consumers.iter().map(|c| c.id()).collect())));
                 }
             }
         }
 
         Ok(None)
+    }
+
+    /// Whether `op` can read `node` as F16 instead.
+    fn reads_half(op: &Op<Tensor>, node: NodeId) -> bool {
+        Self::bucket_with_half_x(op, node).is_some() || op.data().downcast::<FusedPointwise>().is_some()
+    }
+
+    /// A bucket matmul reading `node` only as its F32 input `x`, made to read it as F16.
+    fn bucket_with_half_x(op: &Op<Tensor>, node: NodeId) -> Option<TensorOp> {
+        let only_x = op.inputs().iter().enumerate().all(|(i, &input)| (input == node) == (i == 1));
+        if !only_x {
+            return None;
+        }
+
+        if let Some(fwd) = op.data().downcast::<BucketMatmul>() {
+            (fwd.x_dtype() == DType::F32).then(|| TensorOp::new(fwd.with_x_dtype(DType::F16)))
+        } else if let Some(grad) = op.data().downcast::<BucketMatmulGradW>() {
+            (grad.x_dtype() == DType::F32).then(|| TensorOp::new(grad.with_x_dtype(DType::F16)))
+        } else {
+            None
+        }
     }
 
     /// `sub` with casts to F16 on the outputs in `outs` and from F16 to F32 on the inputs in `ins`,
@@ -236,6 +261,11 @@ impl IRTransform for HalfIntermediates {
             let mut new_consumers = Vec::new();
             for &consumer in &consumers {
                 let cop = ir.get_op(consumer)?.clone();
+                if let Some(new) = Self::bucket_with_half_x(&cop, node) {
+                    new_consumers.push((cop, new));
+                    continue;
+                }
+
                 let cpntwise = cop.data().downcast::<FusedPointwise>().unwrap();
                 let ins =
                     cop.inputs().iter().enumerate().filter(|(_, x)| **x == node).map(|(i, _)| i).collect::<Vec<_>>();

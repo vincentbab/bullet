@@ -1,5 +1,6 @@
 //! Crate for compiling and executing tensor DAGs from `bullet-compiler` on CUDA/ROCm devices.
 
+mod bucket;
 pub mod buffer;
 pub mod function;
 pub mod kernel;

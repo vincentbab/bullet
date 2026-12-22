@@ -23,6 +23,7 @@ use bullet_compiler::{
 };
 
 use crate::{
+    bucket::{BucketMatmuls, CodegenBuckets},
     buffer::{Buffer, SyncOnDrop, SyncOnValue},
     kernel::KernelSrc,
     pointwise::{
@@ -75,6 +76,7 @@ impl<G: Gpu> Function<G> {
 
     pub fn new(device: Arc<Device<G>>, mut ir: TensorIR) -> Result<Self, IRTrace> {
         let props = device.props().clone();
+        ir.transform(BucketMatmuls(props.clone()))?;
         ir.transform(RewritePass(CopyToUnary))?;
         ir.transform(RewritePass(MatmulToBroadcastMul))?;
         ir.transform(DuplicateScalarsAndIndexing)?;
@@ -93,6 +95,7 @@ impl<G: Gpu> Function<G> {
         ir.transform(LowerPointwise(props.clone()))?;
         ir.transform(HalfIntermediates(props.clone()))?;
         ir.transform(CodegenPointwise(props.clone()))?;
+        ir.transform(CodegenBuckets)?;
         ir.transform(CodegenReduction(props.clone()))?;
 
         let mut maps = BTreeMap::new();
