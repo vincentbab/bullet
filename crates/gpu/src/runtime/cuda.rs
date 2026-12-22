@@ -9,6 +9,8 @@ use crate::runtime::{
 
 use raw::*;
 
+mod lt;
+
 /// Marker for the CUDA runtime
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Cuda;
@@ -38,7 +40,7 @@ impl GpuBindings for Cuda {
     type Ctx = CUcontext;
     type Stream = CUstream;
     type Event = CUevent;
-    type BlasHandle = cublasHandle;
+    type BlasHandle = *mut lt::CudaBlas;
     type Kernel = CUfunction;
     type Module = CUmodule;
 
@@ -328,29 +330,31 @@ impl GpuBindings for Cuda {
         code
     }
 
-    unsafe fn blas_create() -> Result<cublasHandle, CudaError> {
-        let mut handle = cublasHandle::default();
-        error::blas(cublasCreate_v2(&mut handle))?;
-        Ok(handle)
+    unsafe fn blas_create() -> Result<*mut lt::CudaBlas, CudaError> {
+        lt::CudaBlas::create()
     }
 
-    unsafe fn blas_destroy(handle: cublasHandle) -> CudaResult {
-        error::blas(cublasDestroy_v2(handle))
+    unsafe fn blas_destroy(handle: *mut lt::CudaBlas) -> CudaResult {
+        lt::CudaBlas::destroy(handle)
     }
 
-    unsafe fn blas_set_stream(handle: cublasHandle, stream: CUstream) -> CudaResult {
-        error::blas(cublasSetStream_v2(handle, stream))
+    unsafe fn blas_set_stream(handle: *mut lt::CudaBlas, stream: CUstream) -> CudaResult {
+        (*handle).set_stream(stream)
     }
 
     unsafe fn blas_gemm(
-        handle: cublasHandle,
+        handle: *mut lt::CudaBlas,
         config: GemmConfig,
         a: CUdeviceptr,
         b: CUdeviceptr,
         c: CUdeviceptr,
     ) -> CudaResult {
+        if (*handle).lt_gemm(config, a, b, c)? {
+            return Ok(());
+        }
+
         error::blas(cublasSgemm_v2(
-            handle,
+            (*handle).handle,
             config.row_mjr_a.into(),
             config.row_mjr_b.into(),
             config.m,
@@ -368,7 +372,7 @@ impl GpuBindings for Cuda {
     }
 
     unsafe fn blas_gemm_batched(
-        handle: cublasHandle,
+        handle: *mut lt::CudaBlas,
         batch_size: c_int,
         config: GemmConfig,
         a: CUdeviceptr,
@@ -376,7 +380,7 @@ impl GpuBindings for Cuda {
         c: CUdeviceptr,
     ) -> CudaResult {
         error::blas(cublasSgemmStridedBatched(
-            handle,
+            (*handle).handle,
             config.row_mjr_a.into(),
             config.row_mjr_b.into(),
             config.m,
@@ -599,6 +603,7 @@ mod raw {
         pub fn cublasCreate_v2(handle: *mut cublasHandle) -> cublasStatus;
         pub fn cublasDestroy_v2(handle: cublasHandle) -> cublasStatus;
         pub fn cublasSetStream_v2(handle: cublasHandle, streamId: CUstream) -> cublasStatus;
+        pub fn cublasSetWorkspace_v2(handle: cublasHandle, workspace: *mut c_void, bytes: usize) -> cublasStatus;
         pub fn cublasSgemm_v2(
             handle: cublasHandle,
             transa: cublasOperation,
