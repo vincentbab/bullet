@@ -11,6 +11,9 @@
 //!
 //! - `select(matmul(w, x) + ...)` → `bucket_matmul(w, x) + select(...)`
 //! - `matmul(selectpad(g), x^T)` → `bucket_matmul_grad_w(g, x)`
+//! - `matmul(w^T, selectpad(g))` → `bucket_dot_matmul(pack(w), g)`, lowered as a pointwise op so
+//!   that it fuses into its consumer (the feature transformer backward): the gradient of the input
+//!   is never written out (`BULLET_BUCKET_DOT=0` keeps the dense GEMM)
 //!
 //! The point is less the arithmetic saved than what it allows: these kernels read `x` with any
 //! dtype, so when they are its only readers `HalfIntermediates` stores it as F16, halving the bytes
@@ -22,7 +25,7 @@ use std::{collections::BTreeMap, sync::atomic::AtomicUsize};
 use bullet_compiler::{
     ir::NodeId,
     tensor::{
-        DType, IRTrace, OpType, TType, TValue, TensorIR, TensorOp,
+        DType, IRTrace, OpType, TType, TValue, TensorIR, TensorOp, f16,
         operation::{CABinary, CABinaryOp, Matmul, MatrixLayout, Select, SelectPad},
         transform::{IRTransform, eliminate::EliminateUnusedOperations, modify::AddOperation},
     },
@@ -594,6 +597,187 @@ impl OpType for BucketMatmulGradW {
     }
 }
 
+/// Layout of the weights [`BucketDotMatmul`] reads (`PointwiseOp::BucketDot`): for bucket `b`, each
+/// group of `per` consecutive reduced indices `e` (`per = 16 / bytes` of `ty`: one 16-byte load) and
+/// each output `o`, the `per` values together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DotLayout {
+    buckets: usize,
+    /// Reduced indices per output.
+    red: usize,
+    /// Outputs per position.
+    out: usize,
+    ty: DType,
+}
+
+impl DotLayout {
+    fn per(&self) -> usize {
+        16 / self.ty.bytes()
+    }
+
+    fn index(&self, b: usize, e: usize, o: usize) -> usize {
+        let per = self.per();
+        ((b * (self.red / per) + e / per) * self.out + o) * per + e % per
+    }
+
+    fn size(&self) -> usize {
+        self.buckets * self.red * self.out
+    }
+}
+
+/// An `m x k` column-major `w` (`m = buckets * rows`) packed into a [`DotLayout`], reducing over the
+/// rows of a bucket (the input gradient).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketPackW {
+    layout: DotLayout,
+}
+
+impl BucketPackW {
+    fn new(k: usize, rows: usize, buckets: usize, ty: DType) -> Self {
+        Self { layout: DotLayout { buckets, red: rows, out: k, ty } }
+    }
+
+    fn source(&self, name: &str) -> String {
+        let DotLayout { buckets, red, out, ty } = self.layout;
+        let per = self.layout.per();
+        let m = buckets * red;
+        let (out_ty, store) = if ty == DType::F16 {
+            (
+                "unsigned short",
+                "unsigned short h;\n    asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n    wt[t] = h;",
+            )
+        } else {
+            ("float", "wt[t] = v;")
+        };
+        format!(
+            r#"extern "C" __global__ void {name}(const float* __restrict__ w, {out_ty}* __restrict__ wt) {{
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= {total}) return;
+    const int o = (t / {per}) % {out}, q = t / ({per} * {out});
+    const int b = q / {groups}, e = (q % {groups}) * {per} + t % {per};
+    const float v = w[o * {m} + b * {red} + e];
+    {store}
+}}
+"#,
+            total = self.layout.size(),
+            groups = red / per,
+        )
+    }
+}
+
+impl OpType for BucketPackW {
+    fn opname(&self) -> String {
+        let DotLayout { buckets, red, out, ty } = self.layout;
+        format!("gpu.bucket_pack_w<{buckets}, {red}, {out}, {ty:?}>")
+    }
+
+    fn inputs(&self) -> Vec<TType> {
+        vec![TType::new(self.layout.size(), DType::F32)]
+    }
+
+    fn outputs(&self) -> Vec<TType> {
+        vec![TType::new(self.layout.size(), self.layout.ty)]
+    }
+
+    fn equals(&self, other: &TensorOp) -> bool {
+        other.downcast::<Self>() == Some(self)
+    }
+
+    fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
+        let TValue::F32(w) = inputs[0] else { return false };
+        let l = self.layout;
+        let m = l.buckets * l.red;
+        let mut packed = vec![0.0; l.size()];
+        for b in 0..l.buckets {
+            for e in 0..l.red {
+                for o in 0..l.out {
+                    packed[l.index(b, e, o)] = w[o * m + b * l.red + e];
+                }
+            }
+        }
+        *outputs[0] = match l.ty {
+            DType::F16 => TValue::F16(packed.into_iter().map(f16::from_f32).collect()),
+            _ => TValue::F32(packed),
+        };
+        true
+    }
+}
+
+/// `y[p * out + o] = sum_e w(b, e, o) * x[p * red + e]` with `b` the bucket of `p` and `w` packed by
+/// [`BucketPackW`]: `matmul(w^T, selectpad(g))` (input gradient). Lowered by the pointwise codegen (`PointwiseOp::BucketDot`), so it fuses into its
+/// neighbours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketDotMatmul {
+    batch: usize,
+    layout: DotLayout,
+}
+
+impl BucketDotMatmul {
+    /// `(batch, out, red, buckets)`
+    pub(crate) fn dims(&self) -> (usize, usize, usize, usize) {
+        let DotLayout { buckets, red, out, .. } = self.layout;
+        (self.batch, out, red, buckets)
+    }
+}
+
+impl OpType for BucketDotMatmul {
+    fn opname(&self) -> String {
+        let DotLayout { buckets, red, out, ty } = self.layout;
+        format!("gpu.bucket_dot_matmul<{}, {buckets}, {red}, {out}, {ty:?}>", self.batch)
+    }
+
+    fn inputs(&self) -> Vec<TType> {
+        let l = self.layout;
+        vec![TType::new(l.size(), l.ty), TType::new(l.red * self.batch, DType::F32), TType::new(self.batch, DType::I32)]
+    }
+
+    fn outputs(&self) -> Vec<TType> {
+        vec![TType::new(self.layout.out * self.batch, DType::F32)]
+    }
+
+    fn equals(&self, other: &TensorOp) -> bool {
+        other.downcast::<Self>() == Some(self)
+    }
+
+    fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
+        let l = self.layout;
+        let (Some(w), TValue::F32(x), TValue::I32(idx)) = (BucketShape::x_values(inputs[0]), inputs[1], inputs[2])
+        else {
+            return false;
+        };
+        let TValue::F32(y) = &mut outputs[0] else { return false };
+
+        for p in 0..self.batch {
+            let b = idx[p].clamp(0, l.buckets as i32 - 1) as usize;
+            for o in 0..l.out {
+                let mut acc = 0.0;
+                for e in 0..l.red {
+                    acc += w[l.index(b, e, o)] * x[p * l.red + e];
+                }
+                y[p * l.out + o] = acc;
+            }
+        }
+
+        true
+    }
+}
+
+/// Weights type for [`BucketDotMatmul`] reducing over `red`: F16 (a 16-byte load holds 8 values
+/// instead of 4) rounds the weights like the TF32 GEMM it replaces, so only when that is allowed.
+fn dot_type(red: usize) -> Option<DType> {
+    let tf32 = std::env::var("BULLET_TF32").map_or(true, |v| v != "0");
+    if tf32 && red.is_multiple_of(8) {
+        Some(DType::F16)
+    } else {
+        red.is_multiple_of(4).then_some(DType::F32)
+    }
+}
+
+/// `BULLET_BUCKET_DOT=0` keeps the dense GEMMs that [`BucketDotMatmul`] replaces.
+fn dot_enabled() -> bool {
+    std::env::var("BULLET_BUCKET_DOT").map_or(true, |v| v != "0")
+}
+
 /// Rewrites selected dense matmuls into bucket kernels, see the module docs.
 #[derive(Clone, Debug)]
 pub struct BucketMatmuls(pub DeviceProps);
@@ -721,6 +905,43 @@ impl BucketMatmuls {
     }
 }
 
+impl BucketMatmuls {
+    /// `matmul(w^T, selectpad(g))` → `bucket_dot_matmul(pack(w), g)`
+    fn grad_x(ir: &mut TensorIR) -> Result<(), IRTrace> {
+        if !dot_enabled() {
+            return Ok(());
+        }
+
+        for op in ir.operations() {
+            let Some(&mm) = op.data().downcast::<Matmul>() else { continue };
+            let [w, rhs] = op.inputs()[..] else { continue };
+            let Some(&pad) = ir.parent_op::<SelectPad>(rhs)? else { continue };
+            let (batch, m, buckets) = (pad.batch.get(), pad.inner.get(), pad.divisor.get());
+            let (rows, k) = (m / buckets, mm.lhs.rows.get());
+
+            let lhs_layout = MatrixLayout { rows: k.into(), cols: m.into(), col_mjr: false };
+            let rhs_layout = MatrixLayout { rows: m.into(), cols: batch.into(), col_mjr: true };
+            if pad.dtype != DType::F32
+                || mm.dtype != DType::F32
+                || mm.batch.get() != 1
+                || mm.lhs != lhs_layout
+                || mm.rhs != rhs_layout
+                || !supported(k, rows, buckets)
+            {
+                continue;
+            }
+            let Some(ty) = dot_type(rows) else { continue };
+
+            let [g, idx] = ir.get_op(ir.get_parent_op(rhs)?)?.inputs()[..] else { continue };
+            let pack = BucketPackW::new(k, rows, buckets, ty);
+            let wt = ir.add_op([w], Ok::<_, IRTrace>(pack))?[0];
+            ir.replace_operation(op.id(), [wt, g, idx], BucketDotMatmul { batch, layout: pack.layout })?;
+        }
+
+        Ok(())
+    }
+}
+
 impl IRTransform for BucketMatmuls {
     fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
         if !enabled(&self.0) {
@@ -730,6 +951,7 @@ impl IRTransform for BucketMatmuls {
         let mut sorts = BTreeMap::new();
         Self::forward(ir, &mut sorts)?;
         Self::grad_w(ir, &mut sorts)?;
+        Self::grad_x(ir)?;
         ir.transform(EliminateUnusedOperations)
     }
 }
@@ -782,6 +1004,21 @@ impl IRTransform for CodegenBuckets {
                         smem,
                     )
                 }
+            } else if let Some(tr) = data.downcast::<BucketPackW>() {
+                let name = name("pack_w");
+                unsafe {
+                    KernelSrc::new(
+                        data.inputs(),
+                        data.outputs(),
+                        name.clone(),
+                        tr.source(&name),
+                        args,
+                        Default::default(),
+                        grid(tr.layout.size().div_ceil(256)),
+                        256,
+                        0,
+                    )
+                }
             } else if let Some(grad) = data.downcast::<BucketMatmulGradW>() {
                 let name = name("grad_w");
                 let blocks = grad.shape.layout().max_tiles(TILE_W);
@@ -824,8 +1061,9 @@ mod tests {
         buckets: usize,
     }
 
-    /// Forward `select(matmul(w, x1) + matmul(w2, x2) + broadcast(bias))` and weight gradients
-    /// `matmul(selectpad(g), x1^T)`, `matmul(selectpad(g), x2^T)`, like an L1 on two halves.
+    /// Forward `select(matmul(w, x1) + matmul(w2, x2) + broadcast(bias))`, weight gradients
+    /// `matmul(selectpad(g), x1^T)`, `matmul(selectpad(g), x2^T)` and input gradients
+    /// `matmul(w1^T, selectpad(g))`, `matmul(w2^T, selectpad(g))`, like an L1 on two halves.
     fn build(c: &Case) -> (TensorIR, BTreeMap<NodeId, TValue>) {
         let Case { batch, k, rows, buckets } = *c;
         let m = rows * buckets;
@@ -854,8 +1092,14 @@ mod tests {
         let grhs = MatrixLayout { rows: batch.into(), cols: k.into(), col_mjr: false };
         let dw1 = ir.add_op([gp, x1], Matmul::new(DType::F32, 1, glhs, grhs)).unwrap()[0];
         let dw2 = ir.add_op([gp, x2], Matmul::new(DType::F32, 1, glhs, grhs)).unwrap()[0];
+        let xlhs = MatrixLayout { rows: k.into(), cols: m.into(), col_mjr: false };
+        let dx1 = ir.add_op([w1, gp], Matmul::new(DType::F32, 1, xlhs, glhs)).unwrap()[0];
+        let dx2 = ir.add_op([w2, gp], Matmul::new(DType::F32, 1, xlhs, glhs)).unwrap()[0];
+        // consumed like the feature transformer backward does
+        let dx = ir.add_binary(dx1, x1, CABinary::Mul).unwrap();
+        let dx = ir.add_binary(dx, dx2, CABinary::Add).unwrap();
 
-        for out in [y, dw1, dw2] {
+        for out in [y, dw1, dw2, dx] {
             ir.register_output(out);
         }
 
@@ -898,6 +1142,8 @@ mod tests {
         ir.check_valid().unwrap();
         assert_eq!(count::<BucketMatmul>(&ir), 2);
         assert_eq!(count::<BucketMatmulGradW>(&ir), 2);
+        assert_eq!(count::<BucketDotMatmul>(&ir), 2);
+        assert_eq!(count::<BucketPackW>(&ir), 2);
         assert_eq!(count::<BucketSort>(&ir), 1);
         assert_eq!(count::<Matmul>(&ir), 0);
 
@@ -917,7 +1163,7 @@ mod tests {
         ] {
             let (mut ir, _) = build(&case);
             ir.transform(BucketMatmuls(props)).unwrap();
-            assert_eq!(count::<Matmul>(&ir), 4);
+            assert_eq!(count::<Matmul>(&ir), 6);
         }
     }
 

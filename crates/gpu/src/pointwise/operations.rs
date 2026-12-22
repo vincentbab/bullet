@@ -66,6 +66,15 @@ pub enum PointwiseOp {
         offset: usize,
         ty: DType,
     },
+    /// `sum_r wt[b, r, c] * g[p * rows + r]` for thread `p * k + c` with `b` the clamped bucket
+    /// of `p`; `wt` packs, for each group of `16 / wty.bytes()` consecutive `r`, the values of
+    /// each `c` together, so that a thread reads them with one 16-byte load.
+    BucketDot {
+        k: usize,
+        rows: usize,
+        buckets: usize,
+        wty: DType,
+    },
 }
 
 impl PointwiseOp {
@@ -107,6 +116,12 @@ impl Operation<PType> for PointwiseOp {
             Self::SpMM { ty, .. } => {
                 vec![PType::Pointer(ty), PType::Pointer(DType::I32), PType::Variable { ty: DType::I32, p2size: 0 }]
             }
+            Self::BucketDot { wty, .. } => vec![
+                PType::Pointer(wty),
+                PType::Pointer(DType::F32),
+                PType::Pointer(DType::I32),
+                PType::Variable { ty: DType::I32, p2size: 0 },
+            ],
             Self::SpMMT { ty, .. } => vec![
                 PType::Pointer(ty),
                 PType::Pointer(DType::I32),
@@ -130,6 +145,7 @@ impl Operation<PType> for PointwiseOp {
             Self::Div | Self::Rem => vec![PType::Variable { ty: DType::I32, p2size: 0 }],
             Self::Broadcast(ty, p2size) => vec![PType::Variable { ty, p2size: p2size.get() }],
             Self::SpMM { ty, p2size, .. } => vec![PType::Variable { ty, p2size }],
+            Self::BucketDot { .. } => vec![PType::Variable { ty: DType::F32, p2size: 0 }],
         }
     }
 }

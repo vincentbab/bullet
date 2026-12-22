@@ -268,6 +268,16 @@ extern \"C\" __global__ void {prep_name}({params}, int* sb_pairs, int* sb_counts
         let mut main = self
             .signature(&name, props, &[("const int*", "sb_pairs"), ("const int*", "sb_counts")])
             .map_err(fmt_err)?;
+        // an input gradient computed in the kernel (`BucketDot`) takes it past 42 registers, down to two
+        // blocks per SM: capping it for three is 10% faster (but slower for the plain kernel, which the
+        // cap makes the compiler squeeze to fewer registers than it needs)
+        if self.ir.operations().any(|op| matches!(op.data(), PointwiseOp::BucketDot { .. })) {
+            main = main.replacen(
+                &format!("__global__ void {name}("),
+                &format!("__global__ void __launch_bounds__({THREADS}, 3) {name}("),
+                1,
+            );
+        }
 
         for k in 0..atomics.len() {
             writeln!(&mut main, "    int sb_ai{k} = -1;\n    float sb_av{k} = 0.0f;").map_err(fmt_err)?;

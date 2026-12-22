@@ -162,6 +162,12 @@ impl<'a> PointwiseBuf<'a> {
         PointwiseNode { builder: self.builder, node }
     }
 
+    /// See [`crate::pointwise::operations::PointwiseOp::BucketDot`]: `self` is `wt`.
+    pub fn bucket_dot(self, g: Self, indices: Self, k: usize, rows: usize, buckets: usize) -> PointwiseNode<'a> {
+        let node = self.builder.add(|ir| ir.bucket_dot(self.node, g.node, indices.node, k, rows, buckets));
+        PointwiseNode { builder: self.builder, node }
+    }
+
     /// Backwards pass of [`PointwiseBuf::sparse_matmul`], accumulating into `self` -
     /// which is therefore zeroed before the kernel is launched
     pub fn sparse_matmul_bwd(self, indices: Self, gradients: PointwiseNode<'a>, matmul: SparseMatmul) {

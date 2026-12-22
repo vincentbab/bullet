@@ -391,6 +391,51 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                 3.. => None,
             }
         }
+        PointwiseOp::BucketDot { k, rows, buckets, wty } => {
+            let per = 16 / wty.bytes();
+            let cast = dialect.reinterpret_cast("float4");
+            let wcast = dialect.reinterpret_cast("uint4");
+            // the `per` values of one 16-byte load of `wt`, as floats
+            let unpack = if wty == DType::F16 {
+                "const float UNIQv[8] = {f16_to_f32((short)(w.x & 0xffff)), f16_to_f32((short)(w.x >> 16)),                  f16_to_f32((short)(w.y & 0xffff)), f16_to_f32((short)(w.y >> 16)),                  f16_to_f32((short)(w.z & 0xffff)), f16_to_f32((short)(w.z >> 16)),                  f16_to_f32((short)(w.w & 0xffff)), f16_to_f32((short)(w.w >> 16))};"
+                    .to_string()
+            } else {
+                "const float UNIQv[4] = {__uint_as_float(w.x), __uint_as_float(w.y), __uint_as_float(w.z),                  __uint_as_float(w.w)};"
+                    .to_string()
+            };
+            let dots = (0..per / 4)
+                .map(|q| {
+                    format!(
+                        "{{ const float4 gv = UNIQg[UNIQj * {} + {q}]; OUT1 += UNIQv[{a}] * gv.x + UNIQv[{b}] * gv.y +                          UNIQv[{c}] * gv.z + UNIQv[{d}] * gv.w; }}",
+                        per / 4,
+                        a = 4 * q,
+                        b = 4 * q + 1,
+                        c = 4 * q + 2,
+                        d = 4 * q + 3,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!(
+                "\
+                float OUT1 = 0.0f;
+                {{
+                    const int UNIQp = IN4 / {k};
+                    const int UNIQb = min(max(IN3[UNIQp], 0), {last});
+                    const float4* UNIQg = {cast}(IN2) + UNIQp * {g4};
+                    const uint4* UNIQw = {wcast}(IN1) + UNIQb * {groups} * {k} + IN4 % {k};
+                    #pragma unroll
+                    for (int UNIQj = 0; UNIQj < {groups}; UNIQj++) {{
+                        const uint4 w = UNIQw[UNIQj * {k}];
+                        {unpack}
+                        {dots}
+                    }}
+                }}",
+                last = buckets - 1,
+                g4 = rows / 4,
+                groups = rows / per,
+            ))
+        }
         PointwiseOp::SpMMT { nnz, rows, cols, stride, offset, .. } => Some(format!(
             "\
                     if (IN4 != 0) {{

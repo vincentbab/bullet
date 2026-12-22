@@ -8,7 +8,7 @@ use bullet_compiler::tensor::{
     },
 };
 
-use crate::runtime::DeviceProps;
+use crate::{bucket::BucketDotMatmul, runtime::DeviceProps};
 
 use super::{PointwiseBuf, PointwiseBuilder, PointwiseIR};
 
@@ -90,6 +90,15 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (select_pad.output_size(), Size::from(1))
+        } else if let Some(dot) = data.downcast::<BucketDotMatmul>() {
+            for &input in op.inputs() {
+                if !ir.is_input(input)? {
+                    return Ok(None);
+                }
+            }
+
+            let (batch, k, _, _) = dot.dims();
+            (Size::from(batch * k), Size::from(1))
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             if let Some(warp_size) = props.warp_size()
                 && reduce.reduction() == Reduction::Sum
@@ -266,6 +275,14 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let fallback = DValue::zero(select_pad.dtype);
 
             mapping.insert(op.outputs()[0], values.conditional_read(idx, cond, fallback, p2size));
+        } else if let Some(dot) = data.downcast::<BucketDotMatmul>() {
+            assert_eq!(p2size, 0);
+            let wt = *inp_buf_map.get(&op.inputs()[0]).unwrap();
+            let g = *inp_buf_map.get(&op.inputs()[1]).unwrap();
+            let indices = *inp_buf_map.get(&op.inputs()[2]).unwrap();
+
+            let (_, k, rows, buckets) = dot.dims();
+            mapping.insert(op.outputs()[0], wt.bucket_dot(g, indices, k, rows, buckets));
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };

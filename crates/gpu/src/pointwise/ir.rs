@@ -287,6 +287,33 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid], op).map(|x| x[0])
     }
 
+    /// See [`PointwiseOp::BucketDot`].
+    pub fn bucket_dot(
+        &mut self,
+        wt: NodeId,
+        g: NodeId,
+        indices: NodeId,
+        k: usize,
+        rows: usize,
+        buckets: usize,
+    ) -> Result<NodeId, IRError> {
+        let PType::Pointer(wty) = self.ir.node(wt)?.ty() else { return Err("Only pointer allowed!".into()) };
+        let PType::Pointer(DType::F32) = self.ir.node(g)?.ty() else { return Err("Only F32 pointer allowed!".into()) };
+        let PType::Pointer(DType::I32) = self.ir.node(indices)?.ty() else {
+            return Err("Only integer pointer allowed!".into());
+        };
+
+        if !matches!(wty, DType::F32 | DType::F16) || !rows.is_multiple_of(16 / wty.bytes()) {
+            return Err("Unsupported bucket dot!".into());
+        }
+
+        for buf in [wt, g, indices] {
+            self.read_from.insert(buf);
+        }
+
+        self.ir.add_op([wt, g, indices, self.tid], PointwiseOp::BucketDot { k, rows, buckets, wty }).map(|x| x[0])
+    }
+
     pub fn sparse_matmul_bwd(
         &mut self,
         weights: NodeId,
@@ -409,6 +436,7 @@ impl PointwiseIR {
             PointwiseOp::Unary { ty, op: Unary::Cast(cast), .. } => {
                 [ty, cast].iter().any(|t| matches!(t, DType::F16 | DType::Bf16))
             }
+            PointwiseOp::BucketDot { wty, .. } => wty == DType::F16,
             _ => false,
         });
 
@@ -478,6 +506,9 @@ impl PointwiseIR {
                 }
                 P::SpMMT { nnz, ty, .. } => {
                     cost += estcost(nnz * ty.bytes(), 0);
+                }
+                P::BucketDot { rows, wty, .. } => {
+                    cost += estcost(rows * (4 + wty.bytes()), 2);
                 }
                 P::Unary { .. }
                 | P::Binary { .. }
