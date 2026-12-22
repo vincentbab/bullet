@@ -37,6 +37,18 @@ impl<G: Gpu> SyncOnDrop<G> {
         Ok(())
     }
 
+    /// Release the attached buffers without syncing the stream, so that more work
+    /// can be queued behind the work that is still running
+    ///
+    /// ### Safety
+    ///
+    /// Work queued on the stream may still be using the buffers, and any host memory
+    /// they are being copied from or to. The caller must order every later use of them
+    /// after that work (e.g. with events), and keep the host memory alive until then.
+    pub unsafe fn release_unsynced(mut self) {
+        self.synced = true;
+    }
+
     pub fn stream(&self) -> Arc<Stream<G>> {
         self.stream.clone()
     }
@@ -93,6 +105,18 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     /// require stream syncing before they can legally be dropped
     pub unsafe fn detach_value(self) -> SyncOnDrop<G> {
         self.sync
+    }
+
+    /// Release the attached buffers without syncing the stream and return the
+    /// stored value
+    ///
+    /// ### Safety
+    ///
+    /// See [`SyncOnDrop::release_unsynced`]; the value may also need the queued work
+    /// to finish before it is valid.
+    pub unsafe fn release_unsynced(self) -> T {
+        unsafe { self.sync.release_unsynced() };
+        self.value
     }
 
     pub fn stream(&self) -> Arc<Stream<G>> {

@@ -58,6 +58,21 @@ impl<'a, G: Gpu> OptimiserUpdateSync<'a, G> {
 
         Ok(())
     }
+
+    /// Release the buffers used by the update without syncing
+    ///
+    /// ### Safety
+    ///
+    /// See [`bullet_gpu::buffer::SyncOnDrop::release_unsynced`].
+    pub unsafe fn release_unsynced(self) {
+        for kernel in self.kernels {
+            unsafe { kernel.release_unsynced() };
+        }
+
+        for copy in self.copies {
+            unsafe { copy.release_unsynced() };
+        }
+    }
 }
 
 type OptimiserUpdateResult<'a, G> = Result<OptimiserUpdateSync<'a, G>, <G as Gpu>::Error>;
@@ -149,6 +164,12 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
 
     pub fn definition(&self) -> &ModelDefinition {
         &self.definition
+    }
+
+    /// Whether updates were added with `add_pre_update` or `add_post_update`, which
+    /// may queue work on streams of their own
+    pub fn has_additional_updates(&self) -> bool {
+        !self.pre_update.is_empty() || !self.post_update.is_empty()
     }
 
     pub fn add_pre_update(&mut self, additional: impl AdditionalUpdate<G>) {
