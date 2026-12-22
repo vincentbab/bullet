@@ -1,12 +1,12 @@
 use std::{
     fs::File,
-    io::BufReader,
-    sync::mpsc::{self, SyncSender},
+    io::{BufReader, ErrorKind, Read},
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
 use bullet_trainer::reader::DataReader;
-use sfbinpack::{ChunkReader, read_chunk_into};
+use sfbinpack::ChunkReader;
 pub use sfbinpack::{
     TrainingDataEntry,
     chess::{
@@ -17,6 +17,19 @@ pub use sfbinpack::{
 };
 
 use crate::game::formats::bulletformat::ChessBoard;
+
+pub fn read_chunk(reader: &mut impl Read, chunk: &mut Vec<u8>) -> bool {
+    let mut header = [0u8; 8];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return false,
+        Err(e) => panic!("{e}"),
+    }
+    assert_eq!(&header[..4], b"BINP", "invalid binpack chunk");
+    chunk.resize(u32::from_le_bytes(header[4..].try_into().unwrap()) as usize, 0);
+    reader.read_exact(chunk).unwrap();
+    true
+}
 
 use super::rng::seeded_rng;
 
@@ -74,144 +87,109 @@ impl<T> DataReader<ChessBoard> for SfBinpackLoader<T>
 where
     T: Fn(&TrainingDataEntry) -> bool + Clone + Send + Sync + 'static,
 {
+    // Pipeline: one reader thread -> `threads` decoders pulling chunks from a shared queue ->
+    // one filler (memcpy) -> SHUFFLE_WORKERS shufflers -> caller. Every stage stops when the
+    // next one hangs up, so returning from `read_chunks` tears the whole pipeline down.
     fn read_chunks<F: FnMut(&[ChessBoard]) -> bool>(&self, _: usize, mut f: F) {
+        const SHUFFLE_WORKERS: usize = 3;
+
         let file_paths = self.file_paths.clone();
         let buffer_size = self.buffer_size;
         let threads = self.threads;
-        let filter = self.filter.clone();
-        let reader_buffer_size = threads.max(1);
 
-        let (reader_sender, reader_receiver) = mpsc::sync_channel::<Vec<Vec<u8>>>(4);
-        let (reader_msg_sender, reader_msg_receiver) = mpsc::sync_channel::<bool>(1);
+        let (chunk_sender, chunk_receiver) = mpsc::sync_channel::<Vec<u8>>(4 * threads);
+        let (decoded_sender, decoded_receiver) = mpsc::sync_channel::<Vec<ChessBoard>>(2 * threads);
+        let (full_sender, full_receiver) = mpsc::sync_channel::<Vec<ChessBoard>>(0);
+        let (buffer_sender, buffer_receiver) = mpsc::sync_channel::<Vec<ChessBoard>>(0);
 
-        std::thread::spawn(move || {
-            let mut games = Vec::new();
-
-            'dataloading: loop {
+        thread::spawn(move || {
+            loop {
                 for file_path in &file_paths {
-                    let mut reader = BufReader::new(File::open(file_path.as_str()).unwrap());
-
+                    let mut reader = BufReader::with_capacity(1 << 22, File::open(file_path.as_str()).unwrap());
                     let mut chunk = Vec::new();
 
-                    while read_chunk_into(&mut reader, &mut chunk).unwrap() {
-                        games.push(std::mem::take(&mut chunk));
-
-                        if games.len() == reader_buffer_size {
-                            if reader_msg_receiver.try_recv().unwrap_or(false) || reader_sender.send(games).is_err() {
-                                break 'dataloading;
-                            }
-
-                            games = Vec::new();
+                    while read_chunk(&mut reader, &mut chunk) {
+                        if chunk_sender.send(std::mem::take(&mut chunk)).is_err() {
+                            return;
                         }
-                    }
-
-                    if !games.is_empty() {
-                        if reader_msg_receiver.try_recv().unwrap_or(false) || reader_sender.send(games).is_err() {
-                            break 'dataloading;
-                        }
-
-                        games = Vec::new();
                     }
                 }
             }
         });
 
-        let (converted_sender, converted_receiver) = mpsc::sync_channel::<Vec<ChessBoard>>(4 * threads);
-        let (converted_msg_sender, converted_msg_receiver) = mpsc::sync_channel::<bool>(1);
+        let chunk_receiver = Arc::new(Mutex::new(chunk_receiver));
+        for _ in 0..threads {
+            let chunk_receiver = chunk_receiver.clone();
+            let decoded_sender = decoded_sender.clone();
+            let filter = self.filter.clone();
 
-        std::thread::spawn(move || {
-            let filter = &filter;
-            let mut should_break = false;
-            'dataloading: while let Ok(chunks) = reader_receiver.recv() {
-                if should_break || converted_msg_receiver.try_recv().unwrap_or(false) {
-                    reader_msg_sender.send(true).unwrap();
-                    break 'dataloading;
-                }
+            thread::spawn(move || {
+                loop {
+                    let next = chunk_receiver.lock().unwrap().recv();
+                    let Ok(chunk) = next else { return };
 
-                should_break = convert_buffer(threads, &converted_sender, &chunks, filter);
-
-                if should_break {
-                    reader_msg_sender.send(true).unwrap();
-                    break 'dataloading;
-                }
-            }
-        });
-
-        let (buffer_sender, buffer_receiver) = mpsc::sync_channel::<Vec<ChessBoard>>(0);
-        let (buffer_msg_sender, buffer_msg_receiver) = mpsc::sync_channel::<bool>(1);
-
-        std::thread::spawn(move || {
-            let mut shuffle_buffer = Vec::with_capacity(buffer_size);
-
-            'dataloading: while let Ok(converted) = converted_receiver.recv() {
-                for entry in converted {
-                    shuffle_buffer.push(entry);
-
-                    if shuffle_buffer.len() == buffer_size {
-                        shuffle(&mut shuffle_buffer);
-
-                        if buffer_msg_receiver.try_recv().unwrap_or(false)
-                            || buffer_sender.send(shuffle_buffer).is_err()
-                        {
-                            converted_msg_sender.send(true).unwrap();
-                            break 'dataloading;
-                        }
-
-                        shuffle_buffer = Vec::with_capacity(buffer_size);
-                    }
-                }
-            }
-        });
-
-        'dataloading: while let Ok(shuffle_buffer) = buffer_receiver.recv() {
-            if f(&shuffle_buffer) {
-                buffer_msg_sender.send(true).unwrap();
-                break 'dataloading;
-            }
-        }
-    }
-}
-
-fn convert_buffer<T>(threads: usize, sender: &SyncSender<Vec<ChessBoard>>, chunks: &[Vec<u8>], filter: &T) -> bool
-where
-    T: Fn(&TrainingDataEntry) -> bool + Sync,
-{
-    let chunk_size = chunks.len().div_ceil(threads);
-    let mut should_break = false;
-
-    thread::scope(|s| {
-        let mut handles = Vec::new();
-
-        for chunk_group in chunks.chunks(chunk_size) {
-            let this_sender = sender.clone();
-            let handle = s.spawn(move || {
-                let mut buffer = Vec::new();
-
-                for chunk in chunk_group {
+                    let mut buffer = Vec::new();
                     let mut reader = ChunkReader::default();
-
-                    while reader.has_next(chunk) {
-                        let entry = reader.next(chunk);
+                    while reader.has_next(&chunk) {
+                        let entry = reader.next(&chunk);
                         if filter(&entry) {
                             buffer.push(convert_to_bulletformat(&entry));
                         }
                     }
+
+                    if decoded_sender.send(buffer).is_err() {
+                        return;
+                    }
                 }
-
-                this_sender.send(buffer).is_err()
             });
-
-            handles.push(handle);
         }
+        drop(decoded_sender);
 
-        for handle in handles {
-            if handle.join().unwrap() {
-                should_break = true;
+        thread::spawn(move || {
+            let mut shuffle_buffer = Vec::with_capacity(buffer_size);
+
+            while let Ok(decoded) = decoded_receiver.recv() {
+                let mut rest = decoded.as_slice();
+
+                while !rest.is_empty() {
+                    let take = rest.len().min(buffer_size - shuffle_buffer.len());
+                    shuffle_buffer.extend_from_slice(&rest[..take]);
+                    rest = &rest[take..];
+
+                    if shuffle_buffer.len() == buffer_size {
+                        let full = std::mem::replace(&mut shuffle_buffer, Vec::with_capacity(buffer_size));
+                        if full_sender.send(full).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let full_receiver = Arc::new(Mutex::new(full_receiver));
+        for _ in 0..SHUFFLE_WORKERS {
+            let full_receiver = full_receiver.clone();
+            let buffer_sender = buffer_sender.clone();
+
+            thread::spawn(move || {
+                loop {
+                    let next = full_receiver.lock().unwrap().recv();
+                    let Ok(mut shuffle_buffer) = next else { return };
+                    shuffle(&mut shuffle_buffer);
+                    if buffer_sender.send(shuffle_buffer).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(buffer_sender);
+
+        while let Ok(shuffle_buffer) = buffer_receiver.recv() {
+            if f(&shuffle_buffer) {
+                break;
             }
         }
-    });
-
-    should_break
+    }
 }
 
 fn shuffle(data: &mut [ChessBoard]) {
