@@ -140,7 +140,12 @@ impl IRTransform for CodegenPointwise {
             if let Some(pntwise) = op.data().downcast::<FusedPointwise>() {
                 let name = format!("kernel{}", pntwise.id());
 
-                if let Some(kernels) = unsafe { pntwise.ir.lower_sparse_bwd(name.clone(), &self.0)? } {
+                let mut prepped = unsafe { pntwise.ir.lower_sparse_bwd(name.clone(), &self.0)? };
+                if prepped.is_none() {
+                    prepped = unsafe { pntwise.ir.lower_f16_spmm(name.clone(), &self.0)? };
+                }
+
+                if let Some(kernels) = prepped {
                     let prep_inputs = kernels.prep_inputs.iter().map(|&i| op.inputs()[i]).collect::<Vec<_>>();
                     let extra = ir.add_op(prep_inputs, Ok::<_, IRTrace>(kernels.prep))?;
 

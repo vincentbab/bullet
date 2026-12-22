@@ -20,6 +20,7 @@ use crate::{
     runtime::{DeviceProps, Dialect, Dim3},
 };
 
+mod f16_spmm;
 mod sparse_bwd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
