@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod f16_spmm;
+mod reduce_atomics;
 mod sparse_bwd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -497,6 +498,10 @@ impl PointwiseIR {
     ///
     /// User must ensure same invariants as KernelSrc hold
     pub unsafe fn lower(&self, name: String, props: &DeviceProps) -> Result<KernelSrc, IRError> {
+        if let Some(src) = unsafe { self.lower_reduce_atomics(name.clone(), props)? } {
+            return Ok(src);
+        }
+
         let KernelArgs { inputs, outputs, arg_order, requires_zero } = self.kernel_args()?;
 
         let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
