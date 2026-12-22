@@ -348,6 +348,37 @@ impl<G: Gpu> Stream<G> {
         unsafe { G::stream_wait_event(self.inner, event.inner) }
     }
 
+    /// Start recording the work queued on this stream into a graph instead of running it,
+    /// returning `false` (and recording nothing) if the backend has no graphs.
+    ///
+    /// ### Safety
+    ///
+    /// Until [`Stream::end_capture`], only queue work that can be captured: kernels, memsets and
+    /// device copies, with no waits on events recorded outside the capture and no host syncs.
+    /// The graph keeps the pointers and kernel arguments of the captured work.
+    pub unsafe fn begin_capture(&self) -> Result<bool, G::Error> {
+        self.device.set()?;
+        unsafe { G::stream_begin_capture(self.inner) }
+    }
+
+    /// End the capture started by [`Stream::begin_capture`].
+    pub fn end_capture(&self) -> Result<Graph<G>, G::Error> {
+        self.device.set()?;
+        let exec = unsafe { G::stream_end_capture(self.inner)? };
+        Ok(Graph { exec, device: self.device.clone() })
+    }
+
+    /// Queue the work of `graph` on this stream.
+    ///
+    /// ### Safety
+    ///
+    /// Every buffer the captured work uses must still be valid, and be safe to use on this stream.
+    pub unsafe fn launch_graph(&self, graph: &Graph<G>) -> Result<(), G::Error> {
+        self.device.check_same(&graph.device, "graph")?;
+        self.device.set()?;
+        unsafe { G::graph_launch(graph.exec, self.inner) }
+    }
+
     /// ### Safety
     ///
     /// User must ensure that `src` and `dst` are valid allocations on this stream's device, of at
@@ -399,6 +430,19 @@ impl<G: Gpu> Stream<G> {
                 bytes,
             )
         }
+    }
+}
+
+/// Work captured from a stream, to queue again in one launch.
+pub struct Graph<G: Gpu> {
+    exec: *mut c_void,
+    device: Arc<Device<G>>,
+}
+
+impl<G: Gpu> Drop for Graph<G> {
+    fn drop(&mut self) {
+        let _ = self.device.set();
+        let _ = unsafe { G::graph_destroy(self.exec) };
     }
 }
 

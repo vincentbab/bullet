@@ -186,6 +186,25 @@ pub trait GpuBindings: 'static {
 
     unsafe fn stream_wait_event(stream: Self::Stream, event: Self::Event) -> Result<(), Self::Err>;
 
+    /// Start capturing the work queued on `stream` into a graph instead of running it, returning
+    /// `false` if this backend has no graphs.
+    unsafe fn stream_begin_capture(_stream: Self::Stream) -> Result<bool, Self::Err> {
+        Ok(false)
+    }
+
+    /// End the capture started by `stream_begin_capture`, returning the instantiated graph.
+    unsafe fn stream_end_capture(_stream: Self::Stream) -> Result<*mut c_void, Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
+
+    unsafe fn graph_launch(_graph: *mut c_void, _stream: Self::Stream) -> Result<(), Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
+
+    unsafe fn graph_destroy(_graph: *mut c_void) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
     unsafe fn kernel_load(func: Self::Kernel) -> Result<(), Self::Err>;
 
     unsafe fn kernel_destroy(kernel: Self::Kernel) -> Result<(), Self::Err>;

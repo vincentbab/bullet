@@ -251,6 +251,31 @@ impl GpuBindings for Cuda {
         error::driver(cuStreamWaitEvent(stream, event, 0))
     }
 
+    unsafe fn stream_begin_capture(stream: CUstream) -> Result<bool, CudaError> {
+        error::driver(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED))?;
+        Ok(true)
+    }
+
+    unsafe fn stream_end_capture(stream: CUstream) -> Result<*mut c_void, CudaError> {
+        let mut graph = std::ptr::null_mut();
+        error::driver(cuStreamEndCapture(stream, &mut graph))?;
+
+        let mut exec = std::ptr::null_mut();
+        let instantiated = error::driver(cuGraphInstantiateWithFlags(&mut exec, graph, 0));
+        error::driver(cuGraphDestroy(graph))?;
+        instantiated?;
+
+        Ok(exec.cast())
+    }
+
+    unsafe fn graph_launch(graph: *mut c_void, stream: CUstream) -> CudaResult {
+        error::driver(cuGraphLaunch(graph.cast(), stream))
+    }
+
+    unsafe fn graph_destroy(graph: *mut c_void) -> CudaResult {
+        error::driver(cuGraphExecDestroy(graph.cast()))
+    }
+
     unsafe fn kernel_load(kernel: CUfunction) -> CudaResult {
         error::driver(cuFuncLoad(kernel))
     }
@@ -476,6 +501,9 @@ mod raw {
     pub type CUdeviceptr = c_ulonglong;
     pub type CUfunction = *mut Opaque;
     pub type CUmodule = *mut Opaque;
+    pub type CUgraph = *mut Opaque;
+    pub type CUgraphExec = *mut Opaque;
+    pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
     pub type CUdevice_attribute = c_uint;
 
     pub const CU_DEVICE_ATTRIBUTE_WARP_SIZE: u32 = 10;
@@ -513,6 +541,16 @@ mod raw {
         pub fn cuStreamDestroy(stream: CUstream) -> CUresult;
         pub fn cuStreamSynchronize(stream: CUstream) -> CUresult;
         pub fn cuStreamWaitEvent(hStream: CUstream, hEvent: CUevent, Flags: c_uint) -> CUresult;
+        pub fn cuStreamBeginCapture_v2(hStream: CUstream, mode: c_uint) -> CUresult;
+        pub fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -> CUresult;
+        pub fn cuGraphInstantiateWithFlags(
+            phGraphExec: *mut CUgraphExec,
+            hGraph: CUgraph,
+            flags: c_ulonglong,
+        ) -> CUresult;
+        pub fn cuGraphDestroy(hGraph: CUgraph) -> CUresult;
+        pub fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> CUresult;
+        pub fn cuGraphExecDestroy(hGraphExec: CUgraphExec) -> CUresult;
         pub fn cuEventCreate(phEvent: *mut CUevent, Flags: c_uint) -> CUresult;
         pub fn cuEventDestroy_v2(hEvent: CUevent) -> CUresult;
         pub fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult;

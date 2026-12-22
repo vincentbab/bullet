@@ -16,7 +16,7 @@ use bullet_compiler::{
 use bullet_gpu::{
     buffer::{Buffer, SyncOnValue},
     function::Function,
-    runtime::{self, Device, Event, Gpu},
+    runtime::{self, Device, Event, Gpu, Graph},
 };
 
 use crate::{
@@ -272,6 +272,14 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
     let mut slot = 0;
     let mut in_flight: Option<InFlight> = None;
 
+    // The work of a step only differs by the batch buffers of its slot, so
+    // after each slot has run once normally, its next step is captured into a graph that every
+    // later step of the slot replays in one launch, saving the gaps between the kernel launches
+    // (`BULLET_CUDA_GRAPH=0` turns it off)
+    let use_graphs = pipelined && std::env::var("BULLET_CUDA_GRAPH").map_or(true, |v| v != "0");
+    let mut graphs: [Option<Graph<G>>; 2] = [None, None];
+    let mut warmed = [false; 2];
+
     // Waits for a queued step to finish, then reports it and runs the callbacks.
     macro_rules! report {
         ($queued:expr) => {{
@@ -357,20 +365,34 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
 
             tlr.copy_from_host_async(&compute_stream, &lr_on_host[slot]).map_err(unexpected)?.release_unsynced();
 
-            backwards
-                .execute(compute_stream.clone(), &tensor_map)
-                .map_err(TrainingError::GradientCalculationError)?
-                .release_unsynced();
+            if let Some(graph) = &graphs[slot] {
+                compute_stream.launch_graph(graph).map_err(unexpected)?;
+            } else {
+                let capture = use_graphs && warmed[slot] && compute_stream.begin_capture().map_err(unexpected)?;
 
-            optimiser
-                .update(&compute_stream, tgf.clone(), tlr.clone(), &gradients)
-                .map_err(TrainingError::OptimiserUpdateError)?
-                .release_unsynced();
+                backwards
+                    .execute(compute_stream.clone(), &tensor_map)
+                    .map_err(TrainingError::GradientCalculationError)?
+                    .release_unsynced();
 
-            loss_aside[slot].copy_from_async(&compute_stream, &loss).map_err(unexpected)?.release_unsynced();
+                optimiser
+                    .update(&compute_stream, tgf.clone(), tlr.clone(), &gradients)
+                    .map_err(TrainingError::OptimiserUpdateError)?
+                    .release_unsynced();
 
-            if let (Some((_, buf)), Some(aside)) = (&norms, &norms_aside) {
-                aside[slot].copy_from_async(&compute_stream, buf).map_err(unexpected)?.release_unsynced();
+                loss_aside[slot].copy_from_async(&compute_stream, &loss).map_err(unexpected)?.release_unsynced();
+
+                if let (Some((_, buf)), Some(aside)) = (&norms, &norms_aside) {
+                    aside[slot].copy_from_async(&compute_stream, buf).map_err(unexpected)?.release_unsynced();
+                }
+
+                if capture {
+                    let graph = compute_stream.end_capture().map_err(unexpected)?;
+                    compute_stream.launch_graph(&graph).map_err(unexpected)?;
+                    graphs[slot] = Some(graph);
+                }
+
+                warmed[slot] = true;
             }
 
             compute_stream.record(&done[slot]).map_err(unexpected)?;
