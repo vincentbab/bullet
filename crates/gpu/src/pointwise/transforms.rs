@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bullet_compiler::{
     ir::{NodeId, OpId},
     tensor::{
-        IRTrace, TensorIR, TensorOp,
-        operation::SubGraph,
+        DType, IRTrace, OpType, TType, TensorIR, TensorOp,
+        operation::{SubGraph, Unary},
         transform::{IRTransform, inline::InlineSubgraphs, modify::AddOperation},
     },
 };
@@ -123,6 +123,154 @@ impl IRTransform for FusePointwise {
                 costs.remove(&argmin.1);
                 cache.remove(&argmin);
             }
+        }
+
+        Ok(())
+    }
+}
+
+/// (producer, output index, node, consumers)
+type Candidate = (OpId, usize, NodeId, Vec<OpId>);
+
+/// Store large F32 tensors that one fused kernel writes and other fused kernels read (e.g. the
+/// activations a forward kernel saves for the backward) as F16: the writer rounds them, the readers
+/// convert them back, halving the memory traffic for them.
+/// On by default, `BULLET_F16_ACTS=0` disables it: values are rounded to 11 significant bits, and
+/// small values (e.g. gradients) can flush to zero.
+#[derive(Clone, Debug)]
+pub struct HalfIntermediates(pub(crate) DeviceProps);
+
+impl HalfIntermediates {
+    /// Elements below which a tensor is left alone.
+    const MIN_SIZE: usize = 1 << 20;
+
+    fn enabled(&self) -> bool {
+        self.0.dialect() == crate::runtime::Dialect::CudaHip
+            && !self.0.is_rocm()
+            && std::env::var("BULLET_F16_ACTS").map_or(true, |v| v != "0")
+    }
+
+    /// A (producer, output index, node, consumers) to convert.
+    fn candidate(ir: &TensorIR, rejected: &BTreeSet<NodeId>) -> Result<Option<Candidate>, IRTrace> {
+        let ops = ir.operations();
+
+        for op in &ops {
+            if op.data().downcast::<FusedPointwise>().is_none() {
+                continue;
+            }
+
+            for (o, &node) in op.outputs().iter().enumerate() {
+                let ty = ir.get_node(node)?.ty();
+                if ty.dtype() != DType::F32
+                    || ty.size().get() < Self::MIN_SIZE
+                    || ir.is_output(node)
+                    || rejected.contains(&node)
+                {
+                    continue;
+                }
+
+                let consumers = ops.iter().filter(|c| c.inputs().contains(&node)).collect::<Vec<_>>();
+                if !consumers.is_empty() && consumers.iter().all(|c| c.data().downcast::<FusedPointwise>().is_some()) {
+                    return Ok(Some((op.id(), o, node, consumers.iter().map(|c| c.id()).collect())));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// `sub` with casts to F16 on the outputs in `outs` and from F16 to F32 on the inputs in `ins`,
+    /// if it is still a pointwise kernel.
+    fn with_casts(
+        sub: &SubGraph,
+        ins: &[usize],
+        outs: &[usize],
+        props: &DeviceProps,
+    ) -> Result<Option<FusedPointwise>, IRTrace> {
+        let mut g = TensorIR::default();
+
+        let inputs = sub
+            .inputs()
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| g.add_input(if ins.contains(&i) { TType::new(ty.size(), DType::F16) } else { ty }))
+            .collect::<Vec<_>>();
+
+        let mut feed = Vec::new();
+        for (i, &input) in inputs.iter().enumerate() {
+            feed.push(if ins.contains(&i) { g.add_unary(input, Unary::Cast(DType::F32))? } else { input });
+        }
+
+        let mut outputs = g.add_op(feed, Ok::<_, IRTrace>(sub.clone()))?;
+        for &o in outs {
+            outputs[o] = g.add_unary(outputs[o], Unary::Cast(DType::F16))?;
+        }
+
+        for &out in &outputs {
+            g.register_output(out);
+        }
+
+        g.transform(InlineSubgraphs)?;
+        let sub = SubGraph::new(g, inputs, outputs)?;
+        FusedPointwise::new(sub, props)
+    }
+}
+
+impl IRTransform for HalfIntermediates {
+    fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
+        if !self.enabled() {
+            return Ok(());
+        }
+
+        let mut rejected = BTreeSet::new();
+
+        while let Some((producer, o, node, consumers)) = Self::candidate(ir, &rejected)? {
+            // build every new kernel first, so that the graph is untouched if one is not pointwise
+            let op = ir.get_op(producer)?.clone();
+            let pntwise = op.data().downcast::<FusedPointwise>().unwrap();
+            let Some(new_producer) = Self::with_casts(&pntwise.sub, &[], &[o], &self.0)? else {
+                rejected.insert(node);
+                continue;
+            };
+
+            let mut new_consumers = Vec::new();
+            for &consumer in &consumers {
+                let cop = ir.get_op(consumer)?.clone();
+                let cpntwise = cop.data().downcast::<FusedPointwise>().unwrap();
+                let ins =
+                    cop.inputs().iter().enumerate().filter(|(_, x)| **x == node).map(|(i, _)| i).collect::<Vec<_>>();
+                match Self::with_casts(&cpntwise.sub, &ins, &[], &self.0)? {
+                    Some(new) => new_consumers.push((cop, TensorOp::new(new))),
+                    None => break,
+                }
+            }
+
+            if new_consumers.len() != consumers.len() {
+                rejected.insert(node);
+                continue;
+            }
+
+            let new_outputs = ir.add_op(op.inputs(), Ok::<_, IRTrace>(new_producer))?;
+            let half = new_outputs[o];
+
+            for (i, (&new, &old)) in new_outputs.iter().zip(op.outputs()).enumerate() {
+                if i != o {
+                    ir.swap_outputs(new, old)?;
+                }
+            }
+
+            for (cop, new) in new_consumers {
+                let inputs = cop.inputs().iter().map(|&x| if x == node { half } else { x }).collect::<Vec<_>>();
+                let new_outputs = ir.add_dyn_op(inputs, Ok(new))?;
+
+                for (&new, &old) in new_outputs.iter().zip(cop.outputs()) {
+                    ir.swap_outputs(new, old)?;
+                }
+
+                ir.remove_op(cop.id())?;
+            }
+
+            ir.remove_op(producer)?;
         }
 
         Ok(())

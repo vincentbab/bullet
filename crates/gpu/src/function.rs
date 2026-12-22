@@ -26,7 +26,7 @@ use crate::{
     buffer::{Buffer, SyncOnDrop, SyncOnValue},
     kernel::KernelSrc,
     pointwise::{
-        transforms::{CodegenPointwise, FusePointwise, LowerPointwise},
+        transforms::{CodegenPointwise, FusePointwise, HalfIntermediates, LowerPointwise},
         write::tystr,
     },
     runtime::{Blas, Device, DeviceProps, Dialect, Dim3, GemmConfig, Gpu, Kernel, Module, Stream},
@@ -91,6 +91,7 @@ impl<G: Gpu> Function<G> {
 
         ir.transform(EliminateCommonSubExpressions)?;
         ir.transform(LowerPointwise(props.clone()))?;
+        ir.transform(HalfIntermediates(props.clone()))?;
         ir.transform(CodegenPointwise(props.clone()))?;
         ir.transform(CodegenReduction(props.clone()))?;
 

@@ -6,8 +6,8 @@
 //! only the summation order can differ. `cublasSgemm` remains the fallback when cuBLASLt has no
 //! algorithm for a shape, for batched GEMMs, and for everything with `BULLET_CUBLASLT=0`.
 //!
-//! `BULLET_TF32=1` lets cuBLASLt round the inputs to TF32 (10-bit mantissa) on the tensor cores,
-//! accumulating in FP32.
+//! By default cuBLASLt may round the inputs to TF32 (10-bit mantissa) on the tensor cores,
+//! accumulating in FP32; `BULLET_TF32=0` keeps full FP32 inputs.
 
 #![allow(non_camel_case_types)]
 
@@ -171,7 +171,7 @@ fn enabled() -> bool {
 }
 
 fn compute_type() -> c_int {
-    if std::env::var("BULLET_TF32").is_ok_and(|v| v == "1") {
+    if std::env::var("BULLET_TF32").map_or(true, |v| v != "0") {
         CUBLAS_COMPUTE_32F_FAST_TF32
     } else {
         CUBLAS_COMPUTE_32F
