@@ -14,7 +14,7 @@ use bullet_compiler::{
     tensor::{DType, IRTrace, TValue},
 };
 use bullet_gpu::{
-    buffer::{Buffer, SyncOnValue},
+    buffer::{Buffer, PinnedBuffer, SyncOnValue},
     function::Function,
     runtime::{self, Device, Event, Gpu, Graph},
 };
@@ -262,7 +262,10 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
 
     let batches_on_device: [TensorMap<G>; 2] = [batch_on_device, next_on_device];
     let mut batches_on_host: [Option<PreparedBatchHost<G>>; 2] = [None, None];
-    let mut lr_on_host = [TValue::F32(vec![0.0]), TValue::F32(vec![0.0])];
+    // pinned: a copy from pageable memory would block the host until the stream reaches it, i.e.
+    // until the step before is done, leaving the device idle while the next step gets queued
+    let lr_pinned = || PinnedBuffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(unexpected);
+    let mut lr_on_host = [lr_pinned()?, lr_pinned()?];
 
     let lr = schedule.lr_schedule;
     let mut batch_queued = true;
@@ -353,7 +356,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         }
 
         let learning_rate = lr(step);
-        lr_on_host[slot] = TValue::F32(vec![learning_rate]);
+        lr_on_host[slot].as_mut_slice::<f32>().unwrap()[0] = learning_rate;
 
         // SAFETY: every buffer is released as soon as its work is queued. Work on the
         // model is ordered by `compute_stream`, and the batch buffers and set-aside
@@ -363,7 +366,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         unsafe {
             compute_stream.wait(&copied[slot]).map_err(unexpected)?;
 
-            tlr.copy_from_host_async(&compute_stream, &lr_on_host[slot]).map_err(unexpected)?.release_unsynced();
+            tlr.copy_from_pinned_async(&compute_stream, &lr_on_host[slot]).map_err(unexpected)?.release_unsynced();
 
             if let Some(graph) = &graphs[slot] {
                 compute_stream.launch_graph(graph).map_err(unexpected)?;
