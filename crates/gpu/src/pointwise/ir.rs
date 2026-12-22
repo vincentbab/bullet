@@ -4,7 +4,7 @@ use std::{
 };
 
 use bullet_compiler::{
-    ir::{IR, IRError, NodeId, TypeSystem},
+    ir::{IR, IRError, NodeId, OpId, TypeSystem},
     tensor::{
         DType, DValue, IRTrace, Size, TType,
         operation::{CABinary, SparseMatmul, Unary},
@@ -19,6 +19,8 @@ use crate::{
     },
     runtime::{DeviceProps, Dialect, Dim3},
 };
+
+mod sparse_bwd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pointwise;
@@ -340,21 +342,45 @@ impl PointwiseIR {
     }
 
     pub fn source_code(&self, kernel_name: &str, props: &DeviceProps) -> Result<String, fmt::Error> {
-        let name = |id: NodeId| format!("n{}", id.inner());
+        let code = self.body_code(props, |_, _| None)?;
+        let mut src = self.signature(kernel_name, props, &[])?;
+
+        for line in code.lines() {
+            writeln!(&mut src, "    {line}")?;
+        }
+
+        writeln!(&mut src, "}}")?;
+
+        Ok(src)
+    }
+
+    /// Name of the variable holding `id` in generated source
+    pub(crate) fn var_name(id: NodeId) -> String {
+        format!("n{}", id.inner())
+    }
+
+    /// The code of every op in topological order. `special` may supply a replacement
+    /// template (same `IN`/`OUT`/`UNIQ` placeholders) for an op.
+    pub(crate) fn body_code(
+        &self,
+        props: &DeviceProps,
+        mut special: impl FnMut(OpId, &PointwiseOp) -> Option<String>,
+    ) -> Result<String, fmt::Error> {
         let mut code = String::new();
 
         for op_id in self.ir.topo_order_ops().unwrap() {
             let op = self.ir.op(op_id).unwrap();
 
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
-                let mut src = code_str(*op.data(), self.size, props).unwrap();
+                let mut src =
+                    special(op_id, op.data()).unwrap_or_else(|| code_str(*op.data(), self.size, props).unwrap());
 
                 for (i, &id) in op.inputs().iter().enumerate() {
-                    src = src.replace(&format!("IN{}", i + 1), &name(id));
+                    src = src.replace(&format!("IN{}", i + 1), &Self::var_name(id));
                 }
 
                 for (i, &id) in op.outputs().iter().enumerate() {
-                    src = src.replace(&format!("OUT{}", i + 1), &name(id));
+                    src = src.replace(&format!("OUT{}", i + 1), &Self::var_name(id));
                 }
 
                 src = src.replace("UNIQ", &format!("uniq_{}_", op_id.inner()));
@@ -363,6 +389,18 @@ impl PointwiseIR {
             }
         }
 
+        Ok(code)
+    }
+
+    /// Kernel signature up to and including the opening brace: one pointer per buffer,
+    /// then the `extra` (type, name) parameters (CUDA/HIP only)
+    pub(crate) fn signature(
+        &self,
+        kernel_name: &str,
+        props: &DeviceProps,
+        extra: &[(&str, &str)],
+    ) -> Result<String, fmt::Error> {
+        let name = Self::var_name;
         let mut src = String::new();
 
         let uses_half = self.ir.operations().any(|op| match *op.data() {
@@ -385,8 +423,15 @@ impl PointwiseIR {
                     let PType::Pointer(ty) = self.ir.node(input).unwrap().ty() else { panic!() };
                     write!(&mut src, "{comma}{}* {}", tystr(ty), name(input))?;
                 }
+
+                for (i, (ty, param)) in extra.iter().enumerate() {
+                    let comma = if i > 0 || !self.bufs.is_empty() { ", " } else { "" };
+                    write!(&mut src, "{comma}{ty} {param}")?;
+                }
             }
             Dialect::Msl => {
+                assert!(extra.is_empty(), "extra kernel parameters are CUDA/HIP only");
+
                 writeln!(&mut src, "#include <metal_stdlib>")?;
                 writeln!(&mut src, "using namespace metal;")?;
                 writeln!(&mut src)?;
@@ -409,12 +454,6 @@ impl PointwiseIR {
         }
 
         writeln!(&mut src, ") {{")?;
-
-        for line in code.lines() {
-            writeln!(&mut src, "    {line}")?;
-        }
-
-        writeln!(&mut src, "}}")?;
 
         Ok(src)
     }
@@ -457,6 +496,28 @@ impl PointwiseIR {
     ///
     /// User must ensure same invariants as KernelSrc hold
     pub unsafe fn lower(&self, name: String, props: &DeviceProps) -> Result<KernelSrc, IRError> {
+        let KernelArgs { inputs, outputs, arg_order, requires_zero } = self.kernel_args()?;
+
+        let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
+        let total = self.size.get();
+
+        unsafe {
+            Ok(KernelSrc::new(
+                inputs,
+                outputs,
+                name,
+                source,
+                arg_order,
+                requires_zero,
+                Dim3 { x: total.div_ceil(256).try_into().unwrap(), y: 1, z: 1 },
+                256,
+                0,
+            ))
+        }
+    }
+
+    /// Kernel parameters, one per buffer in `self.bufs` order
+    pub(crate) fn kernel_args(&self) -> Result<KernelArgs, IRError> {
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         let mut arg_order = Vec::new();
@@ -484,23 +545,25 @@ impl PointwiseIR {
             }
         }
 
-        let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
-        let total = self.size.get();
-
-        unsafe {
-            Ok(KernelSrc::new(
-                inputs,
-                outputs,
-                name,
-                source,
-                arg_order,
-                requires_zero,
-                Dim3 { x: total.div_ceil(256).try_into().unwrap(), y: 1, z: 1 },
-                256,
-                0,
-            ))
-        }
+        Ok(KernelArgs { inputs, outputs, arg_order, requires_zero })
     }
+}
+
+/// A kernel, and one to run just before it that makes some of its inputs.
+pub(crate) struct KernelWithPrep {
+    pub prep: KernelSrc,
+    /// Its inputs are those of the original kernel, then the outputs of `prep`.
+    pub main: KernelSrc,
+    /// For each input of `prep`, the index of the input of the original kernel it is.
+    pub prep_inputs: Vec<usize>,
+}
+
+pub(crate) struct KernelArgs {
+    pub inputs: Vec<TType>,
+    pub outputs: Vec<TType>,
+    /// `(index, is_input)` of each buffer
+    pub arg_order: Vec<(usize, bool)>,
+    pub requires_zero: BTreeSet<usize>,
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
