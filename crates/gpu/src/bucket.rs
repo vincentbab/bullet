@@ -13,7 +13,11 @@
 //! - `matmul(selectpad(g), x^T)` → `bucket_matmul_grad_w(g, x)`
 //! - `matmul(w^T, selectpad(g))` → `bucket_dot_matmul(pack(w), g)`, lowered as a pointwise op so
 //!   that it fuses into its consumer (the feature transformer backward): the gradient of the input
-//!   is never written out (`BULLET_BUCKET_DOT=0` keeps the dense GEMM)
+//!   is never written out
+//! - `select(matmul(w, x) + ...)` with too few inputs for the kernel (an L2) →
+//!   `bucket_dot_matmul(pack(w), x) + select(...)`, which fuses with the rest of the sum
+//!
+//! (`BULLET_BUCKET_DOT=0` keeps the dense GEMMs for the last two)
 //!
 //! The point is less the arithmetic saved than what it allows: these kernels read `x` with any
 //! dtype, so when they are its only readers `HalfIntermediates` stores it as F16, halving the bytes
@@ -626,21 +630,31 @@ impl DotLayout {
 }
 
 /// An `m x k` column-major `w` (`m = buckets * rows`) packed into a [`DotLayout`], reducing over the
-/// rows of a bucket (the input gradient).
+/// rows of a bucket for the input gradient (`transpose`), over the columns for the forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BucketPackW {
     layout: DotLayout,
+    transpose: bool,
 }
 
 impl BucketPackW {
-    fn new(k: usize, rows: usize, buckets: usize, ty: DType) -> Self {
-        Self { layout: DotLayout { buckets, red: rows, out: k, ty } }
+    fn new(k: usize, rows: usize, buckets: usize, ty: DType, transpose: bool) -> Self {
+        let (red, out) = if transpose { (rows, k) } else { (k, rows) };
+        Self { layout: DotLayout { buckets, red, out, ty }, transpose }
+    }
+
+    /// `(rows, k)`
+    fn dims(&self) -> (usize, usize) {
+        let DotLayout { red, out, .. } = self.layout;
+        if self.transpose { (red, out) } else { (out, red) }
     }
 
     fn source(&self, name: &str) -> String {
         let DotLayout { buckets, red, out, ty } = self.layout;
         let per = self.layout.per();
-        let m = buckets * red;
+        let (rows, _) = self.dims();
+        let m = buckets * rows;
+        let (r, c) = if self.transpose { ("e", "o") } else { ("o", "e") };
         let (out_ty, store) = if ty == DType::F16 {
             (
                 "unsigned short",
@@ -655,7 +669,7 @@ impl BucketPackW {
     if (t >= {total}) return;
     const int o = (t / {per}) % {out}, q = t / ({per} * {out});
     const int b = q / {groups}, e = (q % {groups}) * {per} + t % {per};
-    const float v = w[o * {m} + b * {red} + e];
+    const float v = w[{c} * {m} + b * {rows} + {r}];
     {store}
 }}
 "#,
@@ -668,7 +682,7 @@ impl BucketPackW {
 impl OpType for BucketPackW {
     fn opname(&self) -> String {
         let DotLayout { buckets, red, out, ty } = self.layout;
-        format!("gpu.bucket_pack_w<{buckets}, {red}, {out}, {ty:?}>")
+        format!("gpu.bucket_pack_w<{buckets}, {red}, {out}, {ty:?}, {}>", self.transpose)
     }
 
     fn inputs(&self) -> Vec<TType> {
@@ -686,12 +700,14 @@ impl OpType for BucketPackW {
     fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
         let TValue::F32(w) = inputs[0] else { return false };
         let l = self.layout;
-        let m = l.buckets * l.red;
+        let (rows, _) = self.dims();
+        let m = l.buckets * rows;
         let mut packed = vec![0.0; l.size()];
         for b in 0..l.buckets {
             for e in 0..l.red {
                 for o in 0..l.out {
-                    packed[l.index(b, e, o)] = w[o * m + b * l.red + e];
+                    let (r, c) = if self.transpose { (e, o) } else { (o, e) };
+                    packed[l.index(b, e, o)] = w[c * m + b * rows + r];
                 }
             }
         }
@@ -704,7 +720,8 @@ impl OpType for BucketPackW {
 }
 
 /// `y[p * out + o] = sum_e w(b, e, o) * x[p * red + e]` with `b` the bucket of `p` and `w` packed by
-/// [`BucketPackW`]: `matmul(w^T, selectpad(g))` (input gradient). Lowered by the pointwise codegen (`PointwiseOp::BucketDot`), so it fuses into its
+/// [`BucketPackW`]: `matmul(w^T, selectpad(g))` (input gradient), or `select(matmul(w, x))` for few
+/// inputs. Lowered by the pointwise codegen (`PointwiseOp::BucketDot`), so it fuses into its
 /// neighbours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BucketDotMatmul {
@@ -778,6 +795,15 @@ fn dot_enabled() -> bool {
     std::env::var("BULLET_BUCKET_DOT").map_or(true, |v| v != "0")
 }
 
+/// Shapes [`BucketDotMatmul`] handles.
+fn dot_supported(rows: usize, buckets: usize) -> bool {
+    rows.is_power_of_two() && rows <= 32 && (1..=16).contains(&buckets)
+}
+
+/// Most inputs for which a forward goes through [`BucketDotMatmul`] (each output sums them all in one
+/// thread) when they are too few for [`BucketMatmul`].
+const DOT_MAX_K: usize = 64;
+
 /// Rewrites selected dense matmuls into bucket kernels, see the module docs.
 #[derive(Clone, Debug)]
 pub struct BucketMatmuls(pub DeviceProps);
@@ -817,6 +843,7 @@ impl BucketMatmuls {
 
     /// `select(matmul(w, x) + ...)` → `bucket_matmul(w, x) + select(...)`
     fn forward(ir: &mut TensorIR, sorts: &mut BTreeMap<NodeId, NodeId>) -> Result<(), IRTrace> {
+        let dot = dot_enabled();
         for op in ir.operations() {
             let Some(&select) = op.data().downcast::<Select>() else { continue };
             let [input, idx] = op.inputs()[..] else { continue };
@@ -829,7 +856,7 @@ impl BucketMatmuls {
             let mut terms = Vec::new();
             summands(ir, input, &mut terms)?;
 
-            // (w, x, k) of each summand that is a suitable matmul
+            // (w, x, k, weights type if through a dot) of each summand that is a suitable matmul
             let mut matmuls = Vec::new();
             for &term in &terms {
                 let found = match ir.parent_op::<Matmul>(term)? {
@@ -839,7 +866,15 @@ impl BucketMatmuls {
                         let rhs = MatrixLayout { rows: k.into(), cols: batch.into(), col_mjr: true };
                         let fits = mm.dtype == DType::F32 && mm.batch.get() == 1 && mm.lhs == lhs && mm.rhs == rhs;
                         let [w, x] = ir.get_op(ir.get_parent_op(term)?)?.inputs()[..] else { unreachable!() };
-                        (fits && supported(k, rows, buckets)).then_some((w, x, k))
+                        if !fits {
+                            None
+                        } else if supported(k, rows, buckets) {
+                            Some((w, x, k, None))
+                        } else if dot && k <= DOT_MAX_K && dot_supported(rows, buckets) {
+                            dot_type(k).map(|ty| (w, x, k, Some(ty)))
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };
@@ -850,14 +885,24 @@ impl BucketMatmuls {
                 continue;
             }
 
-            let sort = Self::sort_for(ir, sorts, idx, SortLayout { batch, buckets })?;
+            let sort = if matmuls.iter().any(|f| matches!(f, Some((.., None)))) {
+                Some(Self::sort_for(ir, sorts, idx, SortLayout { batch, buckets })?)
+            } else {
+                None
+            };
 
             let mut sum = None;
             for (&term, found) in terms.iter().zip(matmuls) {
                 let node = match found {
-                    Some((w, x, k)) => {
+                    Some((w, x, k, None)) => {
                         let shape = BucketShape { batch, k, rows, buckets, x: DType::F32 };
-                        ir.add_op([w, x, idx, sort], Ok::<_, IRTrace>(BucketMatmul { shape }))?[0]
+                        ir.add_op([w, x, idx, sort.unwrap()], Ok::<_, IRTrace>(BucketMatmul { shape }))?[0]
+                    }
+                    Some((w, x, k, Some(ty))) => {
+                        let pack = BucketPackW::new(k, rows, buckets, ty, false);
+                        let packed = ir.add_op([w], Ok::<_, IRTrace>(pack))?[0];
+                        ir.add_op([packed, x, idx], Ok::<_, IRTrace>(BucketDotMatmul { batch, layout: pack.layout }))?
+                            [0]
                     }
                     None => ir.add_op([term, idx], Ok::<_, IRTrace>(select))?[0],
                 };
@@ -926,14 +971,15 @@ impl BucketMatmuls {
                 || mm.batch.get() != 1
                 || mm.lhs != lhs_layout
                 || mm.rhs != rhs_layout
-                || !supported(k, rows, buckets)
+                // no shared memory nor tiling over `k`: any `k`, e.g. the 16 inputs of an L2
+                || !dot_supported(rows, buckets)
             {
                 continue;
             }
             let Some(ty) = dot_type(rows) else { continue };
 
             let [g, idx] = ir.get_op(ir.get_parent_op(rhs)?)?.inputs()[..] else { continue };
-            let pack = BucketPackW::new(k, rows, buckets, ty);
+            let pack = BucketPackW::new(k, rows, buckets, ty, true);
             let wt = ir.add_op([w], Ok::<_, IRTrace>(pack))?[0];
             ir.replace_operation(op.id(), [wt, g, idx], BucketDotMatmul { batch, layout: pack.layout })?;
         }
@@ -1150,6 +1196,23 @@ mod tests {
         assert_eq!(ir.evaluate(inputs).unwrap().unwrap(), expected);
     }
 
+    /// Inputs too few for the forward and weight gradient kernels (an L2): the forward and the input
+    /// gradients through dots, the weight gradients stay dense.
+    #[test]
+    fn small_layers_go_through_dots() {
+        let case = Case { batch: 300, k: 16, rows: 32, buckets: 8 };
+        let (mut ir, inputs) = build(&case);
+        let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
+
+        ir.transform(BucketMatmuls(DeviceProps::testing(Dialect::CudaHip, Some(32), false))).unwrap();
+        ir.check_valid().unwrap();
+        assert_eq!(count::<BucketDotMatmul>(&ir), 4);
+        assert_eq!(count::<BucketSort>(&ir), 0);
+        assert_eq!(count::<Matmul>(&ir), 2);
+
+        assert_eq!(ir.evaluate(inputs).unwrap().unwrap(), expected);
+    }
+
     #[test]
     fn leaves_unsupported_shapes_and_devices() {
         for (case, props) in [
@@ -1200,6 +1263,8 @@ mod tests {
             Case { batch: 513, k: 768, rows: 8, buckets: 16 },
             // several index loads per lane in the sort
             Case { batch: 20000, k: 128, rows: 2, buckets: 16 },
+            // forward and input gradients through dots, dense weight gradients
+            Case { batch: 1000, k: 16, rows: 32, buckets: 8 },
         ] {
             let (ir, inputs) = build(&case);
             let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
