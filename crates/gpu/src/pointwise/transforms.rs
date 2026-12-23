@@ -138,7 +138,19 @@ impl IRTransform for CodegenPointwise {
         // lower fused pointwise to KernelSrc ops
         for op in ir.operations() {
             if let Some(pntwise) = op.data().downcast::<FusedPointwise>() {
-                let src = unsafe { pntwise.ir.lower(format!("kernel{}", pntwise.id()), &self.0)? };
+                let name = format!("kernel{}", pntwise.id());
+
+                if let Some(kernels) = unsafe { pntwise.ir.lower_sparse_bwd(name.clone(), &self.0)? } {
+                    let prep_inputs = kernels.prep_inputs.iter().map(|&i| op.inputs()[i]).collect::<Vec<_>>();
+                    let extra = ir.add_op(prep_inputs, Ok::<_, IRTrace>(kernels.prep))?;
+
+                    let inputs = [op.inputs(), &extra[..]].concat();
+                    let add = AddOperation::new(inputs, Ok(TensorOp::new(kernels.main)));
+                    ir.replace_op(op.id(), add)?;
+                    continue;
+                }
+
+                let src = unsafe { pntwise.ir.lower(name, &self.0)? };
 
                 for (&i1, &i2) in op.data().inputs().iter().zip(src.inputs.iter()) {
                     if i1 != i2 {
